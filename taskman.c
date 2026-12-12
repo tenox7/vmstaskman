@@ -45,6 +45,8 @@ static const char *cres[NCOLOR] = {"Background", "Foreground", "BorderColor", "H
 
 static Display *dpy;
 static Window win, root;
+static Window vroot;		/* the XUI window manager's virtual root */
+static int appsdirty = 1, appsage;
 static Pixmap pix;
 static GC gc;
 static XFontStruct *font;
@@ -126,12 +128,16 @@ static Window selapp;
 
 /* ---- lists ---- */
 
+#define MAXHASH 128
+
 typedef struct {
     int x, y, w, h;		/* inside the border */
     int hh, rh;			/* header and row height */
     int vis, top, n, sb;	/* visible rows, first row, rows, scroll bar shown */
     int drag, dragoff;
     int cx[NCOLS + 1], cw[NCOLS + 1], cmap[NCOLS + 1], nc;
+    unsigned long hash[MAXHASH];	/* each row as last painted */
+    int nhash, lastn, lasttop;
 } List;
 static List plist, alist;
 
@@ -252,6 +258,28 @@ static void box(int x, int y, int w, int h, int c)
     hline(x, y + h - 1, w, c);
     vline(x, y, h, c);
     vline(x + w - 1, y, h, c);
+}
+
+/* The parts of the window to copy to the screen after a sample.  The whole
+   window each second is slow where the screen is slow to write, as on an
+   emulated S3 card: copy the status bar, the rows that changed and the
+   graphs. */
+#define MAXDMG 160
+static XRectangle dmg[MAXDMG];
+static int ndmg;
+
+static void damage(int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (ndmg < 0 || ndmg >= MAXDMG) {
+	ndmg = -1;			/* too many: copy all */
+	return;
+    }
+    dmg[ndmg].x = (short) x;
+    dmg[ndmg].y = (short) y;
+    dmg[ndmg].width = (unsigned short) w;
+    dmg[ndmg].height = (unsigned short) h;
+    ndmg++;
 }
 
 static int tw(const char *s)
@@ -521,8 +549,10 @@ static void update(void)
     rows = nr;
     nrows = n;
     sortrows();
-    if (page == 0) scanapps();
-    dirty = 1;
+    /* the window list costs the server a round trip a window: read it again
+       when windows come, go or change, and every 5 samples for new titles */
+    if (page == 0 && (appsdirty || ++appsage >= 5)) scanapps();
+    if (!dirty) dirty = 2;
 }
 
 /* ======================================================================
@@ -556,8 +586,18 @@ static void findapps(Window w, Window frame, int levels, int indent)
 	return;
     }
     if (XFetchName(dpy, w, &name) && name) {
+	XClassHint ch;
+	int wm = 0;
+	ch.res_name = ch.res_class = 0;
+	if (XGetClassHint(dpy, w, &ch)) {
+	    /* the window manager's own windows, such as the CDE front panel */
+	    wm = ch.res_class && (strcmp(ch.res_class, "Dtwm") == 0 || strcmp(ch.res_class, "Mwm") == 0);
+	    if (debug) printf(" class %s/%s", ch.res_name ? ch.res_name : "", ch.res_class ? ch.res_class : "");
+	    if (ch.res_name) XFree(ch.res_name);
+	    if (ch.res_class) XFree(ch.res_class);
+	}
 	if (debug) printf(" \"%s\"\n", name);
-	if (name[0] && napps < MAXAPPS && w != win) {
+	if (name[0] && napps < MAXAPPS && w != win && !wm) {
 	    apps[napps].frame = frame;
 	    apps[napps].client = w;
 	    strncpy(apps[napps].title, name, sizeof apps[napps].title - 1);
@@ -585,6 +625,8 @@ static void scanapps(void)
     static int dumped;
 
     napps = 0;
+    appsdirty = 0;
+    appsage = 0;
     if (!XQueryTree(dpy, root, &r, &p, &ch, &n)) return;
     dumptree = debug && !dumped;
     for (i = 0; i < n; i++) {
@@ -595,6 +637,10 @@ static void scanapps(void)
 	    a.height >= DisplayHeight(dpy, DefaultScreen(dpy)) &&
 	    XQueryTree(dpy, ch[i], &r, &p, &vch, &vn)) {
 	    if (dumptree) printf("%lx: virtual root\n", (unsigned long) ch[i]);
+	    if (ch[i] != vroot) {
+		vroot = ch[i];
+		XSelectInput(dpy, vroot, SubstructureNotifyMask);
+	    }
 	    for (j = 0; j < vn; j++) findapps(vch[j], vch[j], 5, 1);
 	    if (vch) XFree((char *) vch);
 	    vch = 0;
@@ -604,7 +650,6 @@ static void scanapps(void)
     if (dumptree) fflush(stdout);
     dumped = 1;
     if (ch) XFree((char *) ch);
-    dirty = 1;
 }
 
 static int appsel(void)
@@ -681,6 +726,8 @@ static void drawlist(List *l, const char **titles, const int *right, int sel, Ce
     }
     hline(l->x, l->y + l->hh - 2, right2 - l->x, C_FG);
     for (i = 0; i < l->vis && l->top + i < l->n; i++) {
+	unsigned long h = l->top + i == sel ? 1 : 0;
+	char *q;
 	y = l->y + l->hh + i * l->rh;
 	fg = C_FG;
 	if (l->top + i == sel) {
@@ -695,8 +742,22 @@ static void drawlist(List *l, const char **titles, const int *right, int sel, Ce
 	    if (x + w > right2) w = right2 - x;
 	    cell(l->top + i, c, buf);
 	    textfit(x + 5, y, w - 10, buf, fg, right[c]);
+	    for (q = buf; *q; q++) h = h * 31 + (unsigned char) *q;
+	    h = h * 31 + 1;
 	}
+	if (i >= MAXHASH || i >= l->nhash || l->hash[i] != h) damage(l->x, y, right2 - l->x, l->rh);
+	if (i < MAXHASH) l->hash[i] = h;
     }
+    /* rows that are gone */
+    if (i < l->nhash) {
+	y = l->y + l->hh + i * l->rh;
+	damage(l->x, y, right2 - l->x, l->y + l->h - y);
+    }
+    l->nhash = i;
+    if (l->sb && (l->n != l->lastn || l->top != l->lasttop))
+	damage(l->x + l->w - SBW, l->y, SBW, l->h);
+    l->lastn = l->n;
+    l->lasttop = l->top;
     if (l->sb) {
 	/* XUI scroll bar: hollow arrows, a channel and a box in it */
 	x = l->x + l->w - SBW;
@@ -1479,7 +1540,9 @@ static void command(int id)
 
 static void paint(void)
 {
+    int full = dirty != 2, i;
     dst = pix;
+    ndmg = 0;
     layout();
     fill(0, 0, W, H, C_BG);
     nbtn = 0;
@@ -1490,7 +1553,18 @@ static void paint(void)
     statusbar();
     menubar();
     if (menuopen != M_NONE) drawmenu();
-    XCopyArea(dpy, pix, win, gc, 0, 0, (unsigned) W, (unsigned) H, 0, 0);
+    if (!full && ndmg >= 0) {
+	damage(0, SBY, W, H - SBY);			/* status bar */
+	/* buttons: 10 above the bottom of the page, fh + 10 high, a shadow */
+	damage(PX, PY + PH - 30 - SHADOW - fh, PW, fh + 22 + SHADOW);
+	if (page == 2) damage(PX, PY, PW, PH);		/* graphs */
+    }
+    if (full || ndmg < 0)
+	XCopyArea(dpy, pix, win, gc, 0, 0, (unsigned) W, (unsigned) H, 0, 0);
+    else
+	for (i = 0; i < ndmg; i++)
+	    XCopyArea(dpy, pix, win, gc, dmg[i].x, dmg[i].y, dmg[i].width, dmg[i].height,
+		      dmg[i].x, dmg[i].y);
     if (dlg && dwin) drawdialog();
 }
 
@@ -1901,6 +1975,7 @@ int main(int argc, char **argv)
     XChangeProperty(dpy, win, a_protocols, XA_ATOM, 32, PropModeReplace, (unsigned char *) &a_delete, 1);
     XSelectInput(dpy, win, ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask |
 		 ButtonReleaseMask | PointerMotionMask);
+    XSelectInput(dpy, root, SubstructureNotifyMask);	/* windows come and go */
     gv.graphics_exposures = False;
     gv.font = font->fid;
     gc = XCreateGC(dpy, win, GCGraphicsExposures | GCFont, &gv);
@@ -1924,6 +1999,10 @@ int main(int argc, char **argv)
 		if (ev.type == KeyPress) printf(" keycode %u state %x keysym %lx", ev.xkey.keycode, ev.xkey.state, (unsigned long) XLookupKeysym(&ev.xkey, 0));
 		printf("\n");
 		fflush(stdout);
+	    }
+	    if (ev.xany.window == root || (vroot && ev.xany.window == vroot)) {
+		appsdirty = 1;		/* a top-level window changed */
+		continue;
 	    }
 	    switch (ev.type) {
 	    case Expose:

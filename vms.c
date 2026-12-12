@@ -1,5 +1,6 @@
 /*
- * vms.c - the VMS backend of Task Manager: VAX/VMS 5.5 and later.
+ * vms.c - the VMS backend of Task Manager: VAX/VMS 5.5 and later, and
+ * OpenVMS on Alpha, Itanium and x86.
  *
  * Processes come from one wildcard $GETJPI pass a sample.  It asks VMS not to
  * swap the processes in, not to interrupt them with an AST, and to answer for
@@ -7,11 +8,12 @@
  * is read only for new processes and then for a few processes a sample.
  *
  * CPU and memory come from the exec's own counters, as MONITOR and SHOW
- * MEMORY read them: the per-CPU database (ticks in each mode, and idle ticks)
- * and the free and modified page counts.  They are readable from user mode.
- * Their addresses are read at start from SYS$SYSTEM:SYS.STB, the exec's
- * symbol table, so one image runs on every VMS version.  A read that fails is
- * caught, and the numbers are then shown as "--".
+ * MEMORY read them: ticks in each mode, idle ticks, and the free and modified
+ * page counts.  On the VAX the program reads them itself: the cells are
+ * readable from user mode, and their addresses are read at start from
+ * SYS$SYSTEM:SYS.STB, the exec's symbol table, so one image runs on every VAX
+ * VMS version.  A read that fails is caught, and the numbers are then shown
+ * as "--".  The other CPUs have $GETRMI, which MONITOR uses there.
  */
 
 #include <stdio.h>
@@ -24,9 +26,32 @@
 #include <jpidef.h>
 #include <syidef.h>
 #include <starlet.h>
+#ifdef __VAX
 #include <rms.h>
+#else
+#include <rmidef.h>
+#endif
 #include <X11/Xlib.h>
 #include "backend.h"
+
+#define CLI_M_NOWAIT 1
+
+int lib$spawn(), lib$get_ef(), lib$wait();
+
+typedef struct {
+    unsigned short len, code;
+    void *buf;
+    unsigned short *rlen;
+} Item;
+
+static void trim(char *s, int len)
+{
+    s[len] = 0;
+    while (len > 0 && s[len - 1] == ' ') s[--len] = 0;
+}
+
+#ifdef __VAX
+#define PAGEKB(n) ((n) / 2)		/* a VAX page is 512 bytes */
 
 /* The exec cells, and their addresses from SYS.STB */
 enum { X_FREECNT, X_MFYCNT, X_ACTIVE, X_MAXMEM, X_FAULTS, X_DIRIO, X_BUFIO,
@@ -43,16 +68,6 @@ static unsigned long xaddr[NX];
    includes the idle ticks. */
 #define CPU_L_KERNEL 632
 #define CPU_L_NULLCPU 660
-
-#define CLI_M_NOWAIT 1
-
-int lib$spawn(), lib$get_ef(), lib$wait();
-
-typedef struct {
-    unsigned short len, code;
-    void *buf;
-    unsigned short *rlen;
-} Item;
 
 static jmp_buf readjmp;
 static int readfail;
@@ -178,6 +193,85 @@ static int execread(TmSample *s)
     return 0;
 }
 
+static int execinit(void)
+{
+    if (stbload() != 0) readfail = 1;
+    return 0;
+}
+
+#else	/* Alpha, Itanium, x86 */
+
+static unsigned long pagebytes = 8192, memtotal;
+static unsigned int rmiefn;
+#define PAGEKB(n) ((unsigned long) ((n) * (double) pagebytes / 1024))
+
+/* $GETRMI: ticks in each mode, summed over all CPUs (8 bytes each), and the
+   list sizes and counters (4 bytes each: the call fails with another size).
+   Interrupt time does not include the idle time, as it does on the VAX. */
+static int execread(TmSample *s)
+{
+    static const unsigned short cpuitem[8] = {
+	RMI$_CPUKERNEL, RMI$_CPUEXEC, RMI$_CPUSUPER, RMI$_CPUUSER,
+	RMI$_CPUINTSTK, RMI$_CPUCOMPAT, RMI$_CPUMPSYNCH, RMI$_CPUIDLE
+    };
+    static const unsigned short cntitem[5] = {
+	RMI$_FRLIST, RMI$_MODLIST, RMI$_FAULTS, RMI$_DIRIO, RMI$_BUFIO
+    };
+    unsigned int t[8][2], c[5];
+    unsigned short iosb[4];
+    Item it[14];
+    int i, st;
+
+    memset(t, 0, sizeof t);
+    memset(c, 0, sizeof c);
+    memset(it, 0, sizeof it);
+    for (i = 0; i < 8; i++) {
+	it[i].len = 8; it[i].code = cpuitem[i]; it[i].buf = t[i];
+    }
+    for (i = 0; i < 5; i++) {
+	it[8 + i].len = 4; it[8 + i].code = cntitem[i]; it[8 + i].buf = &c[i];
+    }
+    st = sys$getrmi(rmiefn, 0, 0, it, iosb, 0, 0);
+    if (st & 1) {
+	sys$synch(rmiefn, iosb);
+	st = iosb[0];
+    }
+    if (!(st & 1)) return -1;
+    /* t: kernel exec super user interrupt compat mpsynch idle (low longword) */
+    s->ncpu = 1;
+    s->cpuid[0] = 0;
+    s->total[0] = t[0][0] + t[1][0] + t[2][0] + t[3][0] + t[4][0] + t[5][0] +
+	t[6][0] + t[7][0];
+    s->busy[0] = s->total[0] - t[7][0];
+    s->kern[0] = t[0][0] + t[1][0] + t[4][0] + t[6][0];
+    s->cpuvalid = 1;
+    s->memtotal = memtotal;
+    s->memfree = PAGEKB(c[0]);
+    s->memmod = PAGEKB(c[1]);
+    s->faults = c[2];
+    s->dirio = c[3];
+    s->bufio = c[4];
+    return 0;
+}
+
+static int execinit(void)
+{
+    unsigned long pg = 0, mem = 0;
+    unsigned short l;
+    Item it[3];
+
+    memset(it, 0, sizeof it);
+    it[0].len = 4; it[0].code = SYI$_PAGE_SIZE; it[0].buf = &pg; it[0].rlen = &l;
+    it[1].len = 4; it[1].code = SYI$_MEMSIZE; it[1].buf = &mem; it[1].rlen = &l;
+    sys$getsyiw(0, 0, 0, it, 0, 0, 0);
+    if (pg) pagebytes = pg;
+    memtotal = PAGEKB(mem);
+    if (!(lib$get_ef(&rmiefn) & 1)) rmiefn = 0;
+    return 0;
+}
+
+#endif
+
 /* Image names, kept between samples */
 typedef struct {
     unsigned long pid;
@@ -237,12 +331,6 @@ static TmProc *findlast(unsigned long pid)
     return 0;
 }
 
-static void trim(char *s, int len)
-{
-    s[len] = 0;
-    while (len > 0 && s[len - 1] == ' ') s[--len] = 0;
-}
-
 int tm_sample(TmSample *s)
 {
     unsigned long wild = 0xFFFFFFFF, pid, cpu, ppg, gpg, pgq, pgf, flt, dio, bio, state, pri, prib;
@@ -270,8 +358,8 @@ int tm_sample(TmSample *s)
     si[2].len = 4; si[2].code = SYI$_PAGEDYN; si[2].buf = &sv[2]; si[2].rlen = &svl;
     si[3].len = 4; si[3].code = SYI$_NPAGEDYN; si[3].buf = &sv[3]; si[3].rlen = &svl;
     if (sys$getsyiw(0, 0, 0, si, 0, 0, 0) & 1) {
-	s->pftotal = sv[0] / 2;
-	s->pffree = sv[1] / 2;
+	s->pftotal = PAGEKB(sv[0]);	/* pages of the CPU */
+	s->pffree = PAGEKB(sv[1]);
 	s->paged = sv[2] / 1024;
 	s->nonpaged = sv[3] / 1024;
     }
@@ -513,6 +601,6 @@ int tm_init(char *sysname, int len)
     ji[0].len = 4; ji[0].code = JPI$_PID; ji[0].buf = &pid;
     sys$getjpiw(0, 0, 0, ji, 0, 0, 0);
     selfpid = pid;
-    if (stbload() != 0) readfail = 1;
+    execinit();
     return 0;
 }
