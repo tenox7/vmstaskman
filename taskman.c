@@ -3,6 +3,10 @@
  * the layout of the Windows NT 4 Task Manager, in the look of DECwindows XUI,
  * for VAX/VMS 5.5.
  *
+ * A clone of Neozeed's NT 3.1 Task Manager (NTPERF3X,
+ * https://github.com/neozeed/nt31taskman), which is a clone of the
+ * Windows NT Task Manager by Dave Plummer.
+ *
  * Xlib only: the window, menus, tabs, lists, graphs and dialogs are drawn
  * here, into a pixmap that is then copied to the window.  The system data
  * comes from backend.h: vms.c on VMS, fake.c elsewhere for tests.

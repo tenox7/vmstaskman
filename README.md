@@ -1,6 +1,8 @@
 # VMS Task Manager
 
-The Windows NT 4 Task Manager layout, in the DECwindows XUI look, for VAX/VMS. Made after [NTPERF3X](https://github.com/tenox7/nt31taskman).
+The Windows NT 4 Task Manager layout, in the DECwindows XUI look, for VAX/VMS.
+
+A clone of [Neozeed's NT 3.1 Task Manager](https://github.com/neozeed/nt31taskman) (NTPERF3X). That is a clone of the Windows NT Task Manager by [Dave Plummer](https://en.wikipedia.org/wiki/Dave_Plummer).
 
 ![Applications](applications.png)
 ![Processes](processes.png)
