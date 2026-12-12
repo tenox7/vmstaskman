@@ -8,9 +8,10 @@
  *
  * CPU and memory come from the exec's own counters, as MONITOR and SHOW
  * MEMORY read them: the per-CPU database (ticks in each mode, and idle ticks)
- * and the free and modified page counts.  They are readable from user mode;
- * the image links with SYS$SYSTEM:SYS.STB.  A read that fails is caught, and
- * the numbers are then shown as "--".
+ * and the free and modified page counts.  They are readable from user mode.
+ * Their addresses are read at start from SYS$SYSTEM:SYS.STB, the exec's
+ * symbol table, so one image runs on every VMS version.  A read that fails is
+ * caught, and the numbers are then shown as "--".
  */
 
 #include <stdio.h>
@@ -23,15 +24,19 @@
 #include <jpidef.h>
 #include <syidef.h>
 #include <starlet.h>
+#include <rms.h>
 #include <X11/Xlib.h>
 #include "backend.h"
 
-#pragma extern_model save
-#pragma extern_model strict_refdef
-extern int SCH$GL_FREECNT, SCH$GL_MFYCNT, SMP$GL_ACTIVE_CPUS, MMG$GL_MAXMEM;
-extern int PMS$GL_FAULTS, PMS$GL_DIRIO, PMS$GL_BUFIO;
-extern int SMP$GL_CPU_DATA[32];
-#pragma extern_model restore
+/* The exec cells, and their addresses from SYS.STB */
+enum { X_FREECNT, X_MFYCNT, X_ACTIVE, X_MAXMEM, X_FAULTS, X_DIRIO, X_BUFIO,
+       X_CPUDATA, NX };
+static const char *xname[NX] = {
+    "SCH$GL_FREECNT", "SCH$GL_MFYCNT", "SMP$GL_ACTIVE_CPUS", "MMG$GL_MAXMEM",
+    "PMS$GL_FAULTS", "PMS$GL_DIRIO", "PMS$GL_BUFIO", "SMP$GL_CPU_DATA"
+};
+static unsigned long xaddr[NX];
+#define XCELL(x) (*(volatile unsigned long *) xaddr[x])
 
 /* $CPUDEF (LIB.MLB, VMS 5.5): ticks in kernel, exec, super, user, interrupt,
    compat and MP synch modes, then the idle (null) ticks.  The interrupt count
@@ -51,6 +56,75 @@ typedef struct {
 
 static jmp_buf readjmp;
 static int readfail;
+
+static unsigned long le32(const unsigned char *p)
+{
+    return p[0] | (unsigned long) p[1] << 8 | (unsigned long) p[2] << 16 |
+	(unsigned long) p[3] << 24;
+}
+
+/* Find the exec cells in SYS$SYSTEM:SYS.STB, an object module: its GSD
+   records define each exec symbol with its absolute address.  Entries
+   ($OBJDEF): 0 PSECT, 1 symbol, 4 symbol with word psect, 13 vectored and
+   16 version-masked symbol, 2 5 14 17 entry points.  Other kinds end the
+   record.  Returns the number of cells not found. */
+static int stbload(void)
+{
+    static char fn[] = "SYS$SYSTEM:SYS.STB";
+    static unsigned char rec[2048];
+    struct FAB fab;
+    struct RAB rab;
+    int left = NX, len, o, t, nameoff, valoff, n, i;
+    unsigned flags;
+
+    fab = cc$rms_fab;
+    fab.fab$l_fna = fn;
+    fab.fab$b_fns = sizeof fn - 1;
+    fab.fab$b_fac = FAB$M_GET;
+    fab.fab$b_shr = FAB$M_SHRGET;
+    if (!(sys$open(&fab) & 1)) return left;
+    rab = cc$rms_rab;
+    rab.rab$l_fab = &fab;
+    rab.rab$l_ubf = (char *) rec;
+    rab.rab$w_usz = sizeof rec;
+    if (!(sys$connect(&rab) & 1)) {
+	sys$close(&fab);
+	return left;
+    }
+    while (left > 0 && (sys$get(&rab) & 1)) {
+	len = rab.rab$w_rsz;
+	if (len < 2 || rec[0] != 1) continue;		/* OBJ$C_GSD */
+	for (o = 1; o + 4 < len; o += nameoff + 1 + rec[o + nameoff]) {
+	    t = rec[o];
+	    flags = rec[o + 2] | rec[o + 3] << 8;
+	    valoff = 0;
+	    switch (t) {
+	    case 0: nameoff = 8; break;
+	    case 1: case 4: case 13: case 16:
+		if (!(flags & 2)) { nameoff = 4; break; }	/* a reference */
+		nameoff = t == 1 ? 9 : t == 4 ? 10 : 13;
+		valoff = t == 4 ? 6 : 5;
+		break;
+	    case 2: nameoff = 11; break;
+	    case 5: nameoff = 12; break;
+	    case 14: case 17: nameoff = 15; break;
+	    default: nameoff = -1; break;
+	    }
+	    if (nameoff < 0 || o + nameoff >= len) break;
+	    n = rec[o + nameoff];
+	    if (o + nameoff + 1 + n > len) break;
+	    if (!valoff || (flags & 8)) continue;		/* relative: not exec */
+	    for (i = 0; i < NX; i++)
+		if (!xaddr[i] && (int) strlen(xname[i]) == n &&
+		    memcmp(rec + o + nameoff + 1, xname[i], n) == 0) {
+		    xaddr[i] = le32(rec + o + valoff);
+		    left--;
+		}
+	}
+    }
+    sys$close(&fab);
+    return left;
+}
 
 static void onsignal(int sig)
 {
@@ -75,11 +149,11 @@ static int execread(TmSample *s)
 	s->cpuvalid = 0;
 	return -1;
     }
-    active = SMP$GL_ACTIVE_CPUS;
+    active = (int) XCELL(X_ACTIVE);
     n = 0;
     for (i = 0; i < 32 && n < TM_MAXCPU; i++) {
 	if (!(active & (1 << i))) continue;
-	db = (char *) SMP$GL_CPU_DATA[i];
+	db = (char *) ((volatile unsigned long *) xaddr[X_CPUDATA])[i];
 	if (db == 0) continue;
 	for (m = 0; m < 8; m++) t[m] = *(unsigned long *) (db + CPU_L_KERNEL + 4 * m);
 	/* t: kernel exec super user interrupt compat mpsynch, then t[7] idle */
@@ -93,12 +167,12 @@ static int execread(TmSample *s)
     s->cpuvalid = n > 0;
     /* MAXMEM leaves out the pages the console keeps (500 on a 4000-VLC);
        memory comes in whole MB, as SHOW MEMORY shows it */
-    s->memtotal = ((unsigned long) MMG$GL_MAXMEM + 2047) / 2048 * 1024;
-    s->memfree = (unsigned long) SCH$GL_FREECNT / 2;
-    s->memmod = (unsigned long) SCH$GL_MFYCNT / 2;
-    s->faults = (unsigned long) PMS$GL_FAULTS;
-    s->dirio = (unsigned long) PMS$GL_DIRIO;
-    s->bufio = (unsigned long) PMS$GL_BUFIO;
+    s->memtotal = (XCELL(X_MAXMEM) + 2047) / 2048 * 1024;
+    s->memfree = XCELL(X_FREECNT) / 2;
+    s->memmod = XCELL(X_MFYCNT) / 2;
+    s->faults = XCELL(X_FAULTS);
+    s->dirio = XCELL(X_DIRIO);
+    s->bufio = XCELL(X_BUFIO);
     signal(SIGBUS, oldbus);
     signal(SIGSEGV, oldsegv);
     return 0;
@@ -439,5 +513,6 @@ int tm_init(char *sysname, int len)
     ji[0].len = 4; ji[0].code = JPI$_PID; ji[0].buf = &pid;
     sys$getjpiw(0, 0, 0, ji, 0, 0, 0);
     selfpid = pid;
+    if (stbload() != 0) readfail = 1;
     return 0;
 }
