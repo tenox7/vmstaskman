@@ -1,6 +1,6 @@
 /*
  * vms.c - the VMS backend of Task Manager: VAX/VMS 5.5 and later, and
- * OpenVMS on Alpha, Itanium and x86.
+ * OpenVMS on Alpha and Itanium.
  *
  * Processes come from one wildcard $GETJPI pass a sample.  It asks VMS not to
  * swap the processes in, not to interrupt them with an AST, and to answer for
@@ -199,28 +199,39 @@ static int execinit(void)
     return 0;
 }
 
-#else	/* Alpha, Itanium, x86 */
+#else	/* Alpha, Itanium */
 
 static unsigned long pagebytes = 8192, memtotal;
 static unsigned int rmiefn;
 #define PAGEKB(n) ((unsigned long) ((n) * (double) pagebytes / 1024))
 
-/* $GETRMI: ticks in each mode, summed over all CPUs (8 bytes each), and the
-   list sizes and counters (4 bytes each: the call fails with another size).
-   Interrupt time does not include the idle time, as it does on the VAX. */
+static int getrmi(Item *it)
+{
+    unsigned short iosb[4];
+    int st = sys$getrmi(rmiefn, 0, 0, it, iosb, 0, 0);
+    if (st & 1) {
+	sys$synch(rmiefn, iosb);
+	st = iosb[0];
+    }
+    return st;
+}
+
+/* $GETRMI: ticks in each mode, summed over all CPUs, and the counters.  An
+   item with another size than VMS wants fails the whole call: the modes are
+   8 bytes, the counters 4.  The free and modified list sizes are 4 bytes on
+   Alpha and 8 on Itanium: they are read on their own, 8 first.  Interrupt
+   time does not include the idle time, as it does on the VAX. */
 static int execread(TmSample *s)
 {
     static const unsigned short cpuitem[8] = {
 	RMI$_CPUKERNEL, RMI$_CPUEXEC, RMI$_CPUSUPER, RMI$_CPUUSER,
 	RMI$_CPUINTSTK, RMI$_CPUCOMPAT, RMI$_CPUMPSYNCH, RMI$_CPUIDLE
     };
-    static const unsigned short cntitem[5] = {
-	RMI$_FRLIST, RMI$_MODLIST, RMI$_FAULTS, RMI$_DIRIO, RMI$_BUFIO
-    };
-    unsigned int t[8][2], c[5];
-    unsigned short iosb[4];
-    Item it[14];
-    int i, st;
+    static const unsigned short cntitem[3] = { RMI$_FAULTS, RMI$_DIRIO, RMI$_BUFIO };
+    static int listlen = 8;
+    unsigned int t[8][2], c[3], fr[2], mf[2];
+    Item it[12];
+    int i;
 
     memset(t, 0, sizeof t);
     memset(c, 0, sizeof c);
@@ -228,15 +239,20 @@ static int execread(TmSample *s)
     for (i = 0; i < 8; i++) {
 	it[i].len = 8; it[i].code = cpuitem[i]; it[i].buf = t[i];
     }
-    for (i = 0; i < 5; i++) {
+    for (i = 0; i < 3; i++) {
 	it[8 + i].len = 4; it[8 + i].code = cntitem[i]; it[8 + i].buf = &c[i];
     }
-    st = sys$getrmi(rmiefn, 0, 0, it, iosb, 0, 0);
-    if (st & 1) {
-	sys$synch(rmiefn, iosb);
-	st = iosb[0];
+    if (!(getrmi(it) & 1)) return -1;
+    for (;;) {
+	memset(fr, 0, sizeof fr);
+	memset(mf, 0, sizeof mf);
+	memset(it, 0, sizeof it);
+	it[0].len = listlen; it[0].code = RMI$_FRLIST; it[0].buf = fr;
+	it[1].len = listlen; it[1].code = RMI$_MODLIST; it[1].buf = mf;
+	if (getrmi(it) & 1) break;
+	if (listlen == 4) return -1;
+	listlen = 4;
     }
-    if (!(st & 1)) return -1;
     /* t: kernel exec super user interrupt compat mpsynch idle (low longword) */
     s->ncpu = 1;
     s->cpuid[0] = 0;
@@ -246,11 +262,11 @@ static int execread(TmSample *s)
     s->kern[0] = t[0][0] + t[1][0] + t[4][0] + t[6][0];
     s->cpuvalid = 1;
     s->memtotal = memtotal;
-    s->memfree = PAGEKB(c[0]);
-    s->memmod = PAGEKB(c[1]);
-    s->faults = c[2];
-    s->dirio = c[3];
-    s->bufio = c[4];
+    s->memfree = PAGEKB(fr[0]);	/* the low longword, as for the ticks */
+    s->memmod = PAGEKB(mf[0]);
+    s->faults = c[0];
+    s->dirio = c[1];
+    s->bufio = c[2];
     return 0;
 }
 
@@ -558,20 +574,25 @@ void tm_wait(Display *dpy, int ms)
     unsigned int xefn = (unsigned int) ConnectionNumber(dpy);
     long delta[2];
     static float t;
+    int both;
 
     if (ms <= 0) return;
     if (!tefn && !(lib$get_ef(&tefn) & 1)) tefn = 0xFFFF;
-    if (tefn != 0xFFFF && xefn > 0 && xefn < 128 && xefn / 32 == tefn / 32) {
-	delta[0] = -ms * 10000;
-	delta[1] = -1;
-	sys$clref(tefn);
-	sys$setimr(tefn, delta, 0, 1234, 0);
-	sys$wflor(tefn, (1 << (tefn % 32)) | (1 << (xefn % 32)));
-	sys$cantim(1234, 0);
+    if (tefn == 0xFFFF) {
+	t = (ms > 50 ? 50 : ms) / 1000.0f;	/* F-float: not on Itanium */
+	lib$wait(&t);
 	return;
     }
-    t = (ms > 50 ? 50 : ms) / 1000.0f;
-    lib$wait(&t);
+    /* With no flag for X input, look for input every 50 ms */
+    both = xefn > 0 && xefn < 128 && xefn / 32 == tefn / 32;
+    if (!both && ms > 50) ms = 50;
+    delta[0] = -ms * 10000;
+    delta[1] = -1;
+    sys$clref(tefn);
+    sys$setimr(tefn, delta, 0, 1234, 0);
+    if (both) sys$wflor(tefn, (1 << (tefn % 32)) | (1 << (xefn % 32)));
+    else sys$waitfr(tefn);
+    sys$cantim(1234, 0);
 }
 
 void tm_clearinput(Display *dpy)
