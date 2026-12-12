@@ -1,0 +1,40 @@
+$! VMSBUILD.COM - build the VMS Task Manager, TASKMAN.EXE
+$!
+$! VAX/VMS 5.5 or later, DEC C, DECwindows (XUI or Motif: only Xlib is used).
+$! The sources are copied to a work directory on a local disk and built there,
+$! because CC is not reliable on an NFS disk.  TASKMAN.EXE is copied back.
+$!
+$! Usage: @VMSBUILD
+$! Define TASKMAN_WORK to build in another directory.
+$!
+$ ON ERROR THEN GOTO FAIL
+$ SAY := WRITE SYS$OUTPUT
+$ PROC = F$ENVIRONMENT("PROCEDURE")
+$ SRC = F$PARSE(PROC,,,"DEVICE","SYNTAX_ONLY") + F$PARSE(PROC,,,"DIRECTORY","SYNTAX_ONLY")
+$ WORK = F$TRNLNM("TASKMAN_WORK")
+$ IF WORK .EQS. "" THEN WORK = "SYS$SYSDEVICE:[TASKMAN.WORK]"
+$ IF F$PARSE(WORK) .EQS. "" THEN CREATE/DIRECTORY 'WORK'
+$ COPY 'SRC'TASKMAN.C,'SRC'VMS.C,'SRC'BACKEND.H 'WORK'*.*
+$ OLD = F$ENVIRONMENT("DEFAULT")
+$ SET DEFAULT 'WORK'
+$ IF F$TRNLNM("X11") .EQS. "" THEN DEFINE/NOLOG X11 DECW$INCLUDE
+$! XUI's Xlib.h declares few of its functions: IMPLICITFUNC is off
+$ CFLAGS = "/DECC/NOLIST/PREFIX=ALL/WARNINGS=DISABLE=(IMPLICITFUNC)"
+$ SAY "Compiling..."
+$ CC'CFLAGS' TASKMAN.C
+$ CC'CFLAGS' VMS.C
+$ SAY "Linking..."
+$! SYS.STB: the exec's CPU and memory counters, read from user mode
+$ LINK/NOMAP/EXECUTABLE=TASKMAN.EXE TASKMAN,VMS,SYS$SYSTEM:SYS.STB/SELECTIVE_SEARCH,SYS$INPUT/OPTIONS
+SYS$SHARE:DECW$XLIBSHR/SHARE
+$ COPY TASKMAN.EXE 'SRC'TASKMAN.EXE
+$ PURGE/NOLOG 'SRC'TASKMAN.EXE
+$ PURGE/NOLOG 'WORK'*.*
+$ SET DEFAULT 'OLD'
+$ SAY "Built: ", SRC, "TASKMAN.EXE"
+$ EXIT
+$ FAIL:
+$ S = $STATUS
+$ SET DEFAULT 'OLD'
+$ SAY "Build failed"
+$ EXIT S
