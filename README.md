@@ -38,3 +38,5 @@ Options: `-display`, `-geometry`, `-mono`.
 - VAX: the .exe reads the exec addresses from `SYS$SYSTEM:SYS.STB` when it starts, so one .exe runs on all VAX/VMS versions. Link on the oldest VMS: an .exe linked on 5.5-2 runs on 7.3, but not the other way.
 - Alpha and Itanium: CPU and memory come from `$GETRMI`.
 - Test on Linux without a VAX: `cc taskman.c fake.c -lX11`. fake.c gives test data.
+
+Written by Dave Clanker
