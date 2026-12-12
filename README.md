@@ -2,6 +2,7 @@
 
 The Windows NT 4 Task Manager layout, in the DECwindows XUI look, for VAX/VMS. Made after [NTPERF3X](https://github.com/tenox7/nt31taskman).
 
+![Applications](applications.png)
 ![Processes](processes.png)
 ![Performance](performance.png)
 
